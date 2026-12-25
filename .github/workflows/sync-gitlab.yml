@@ -1,43 +1,60 @@
 name: sync gitlab
 
 on:
-  workflow_call:
   workflow_dispatch:
-  repository_dispatch:
-    types: invoke-sync-gitlab
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-gitlab
+  cancel-in-progress: false
 
 jobs:
   sync:
+    if: github.repository == 'speedy005/oscam-emu-new' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
-    - name: checkout oscam-gitlab
-      uses: actions/checkout@v4
-      with:
-        ref: oscam-gitlab
-        fetch-depth: 0
-        token: ${{ secrets.ACTIONS_TOKEN }}
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
 
-    - name: git config
-      run: |
-        git config --global user.name "oscam-emu-bot"
-        git config --global user.email "187860193+oscam-emu-bot@users.noreply.github.com"
+      - name: Check and update tracking branch
+        shell: bash
+        run: |
+          set -euo pipefail
 
-    - name: sync oscam-gitlab with upstream
-      run: |
-        git remote add --track master mirror https://github.com/MOHAMED19OS/oscam.git
-        git fetch mirror
-        ahead=$(git rev-list mirror/master..HEAD --count)
-        if [ $ahead -gt 0 ]; then
-            force='--force'
-            printf "\n$ahead commit(s) ahead upstream -> reset branch and force push changes\n"
-            git reset --hard HEAD~$ahead
-        fi
-        git merge mirror/master
-        git push --follow-tags origin $force
+          git fetch --no-tags origin \
+            refs/heads/oscam-gitlab:refs/remotes/origin/oscam-gitlab
 
-  reuse:
-    uses: ./.github/workflows/merge-gitlab.yml
-    secrets: inherit
-    needs:
-      - sync
+          git fetch --no-tags \
+            https://github.com/speedy005/oscam-git.git \
+            refs/heads/master:refs/remotes/upstream/master
+
+          OLD="$(git rev-parse origin/oscam-gitlab)"
+          NEW="$(git rev-parse upstream/master)"
+
+          if [ "$OLD" = "$NEW" ]; then
+            echo "Upstream is already up to date."
+            exit 0
+          fi
+
+          if ! git merge-base --is-ancestor "$OLD" "$NEW"; then
+            echo "::error::History diverged. Manual review required."
+            exit 1
+          fi
+
+          if ! git diff --quiet "$OLD" "$NEW" -- .github; then
+            echo "::error::GitHub configuration changed. Review required."
+            exit 1
+          fi
+
+          git push origin "${NEW}:refs/heads/oscam-gitlab"
+
+          echo "Tracking branch updated. Review before merging."

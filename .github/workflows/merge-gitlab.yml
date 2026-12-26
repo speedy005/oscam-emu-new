@@ -11,7 +11,7 @@ permissions:
 jobs:
   protect:
     name: Protect .github
-    if: github.repository == 'speedy005/oscam-emu-new' && github.event.pull_request.head.ref == 'oscam-gitlab' && github.event.pull_request.head.repo.full_name == github.repository
+    if: github.repository == 'speedy005/oscam-emu-new' && (github.event.pull_request.head.ref == 'oscam-gitlab' || github.event.pull_request.head.ref == 'integration/pr2-r12093') && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

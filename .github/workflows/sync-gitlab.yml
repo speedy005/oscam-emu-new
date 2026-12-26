@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write
+  pull-requests: write
 
 concurrency:
   group: sync-gitlab
@@ -58,3 +59,33 @@ jobs:
           git push origin "${NEW}:refs/heads/oscam-gitlab"
 
           echo "Tracking branch updated. Review before merging."
+
+      - name: Open review request if needed
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          git fetch --no-tags origin \
+            refs/heads/master:refs/remotes/origin/master \
+            refs/heads/oscam-gitlab:refs/remotes/origin/oscam-gitlab
+
+          if git merge-base --is-ancestor origin/oscam-gitlab origin/master; then
+            echo "No upstream commits awaiting review."
+            exit 0
+          fi
+
+          existing="$(gh pr list --repo "$GITHUB_REPOSITORY" \
+            --base master --head oscam-gitlab --state open \
+            --json number --jq '.[0].number // empty')"
+
+          if [ -n "$existing" ]; then
+            echo "Review request #$existing already exists."
+            exit 0
+          fi
+
+          gh pr create --repo "$GITHUB_REPOSITORY" \
+            --base master --head oscam-gitlab \
+            --title "Review upstream OSCam changes" \
+            --body "Tracking branch updated. Review the changes and required checks before merging."

@@ -1,32 +1,36 @@
-name: merge gitlab
+name: Protect GitHub configuration
 
 on:
-  workflow_call:
-  workflow_dispatch:
+  pull_request:
+    branches:
+      - master
+
+permissions:
+  contents: read
 
 jobs:
-  merge:
+  protect:
+    name: Protect .github
+    if: github.repository == 'speedy005/oscam-emu-new' && github.event.pull_request.head.ref == 'oscam-gitlab' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
-
+    timeout-minutes: 5
     steps:
-    - uses: actions/checkout@v4
-      with:
-        fetch-depth: 0
-        token: ${{ secrets.ACTIONS_TOKEN }}
+      - name: Checkout proposed merge
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
-    - name: git config
-      run: |
-        git config --global user.name "oscam-emu-bot"
-        git config --global user.email "187860193+oscam-emu-bot@users.noreply.github.com"
-
-    - name: merge oscam-gitlab into master
-      run: |
-        if git merge --no-ff origin/oscam-gitlab -m "Auto-Merge branch 'oscam-gitlab'"; then
-            git push --follow-tags origin
-        else
-            printf "\nfiles with merge conflicts:\n"
-            git diff --name-only --diff-filter=U
-            git diff
-            git merge --abort
+      - name: Check protected paths against target branch
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          git cat-file -e "${BASE_SHA}^{commit}"
+          if ! git diff --quiet "$BASE_SHA" HEAD -- .github; then
+            echo "::error::The proposed merge changes .github. Manual review required."
+            git diff --name-status "$BASE_SHA" HEAD -- .github
             exit 1
-        fi
+          fi
+          echo "GitHub configuration unchanged."

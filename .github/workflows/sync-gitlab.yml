@@ -7,7 +7,7 @@ on:
 
 permissions:
   contents: write
-  pull-requests: write
+  pull-requests: read
 
 concurrency:
   group: sync-gitlab
@@ -21,71 +21,135 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           ref: master
           fetch-depth: 0
 
-      - name: Check and update tracking branch
+      - name: Verify source and advance tracking
+        id: tracking
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0
+          [[ "$GITHUB_REPOSITORY" == 'speedy005/oscam-emu-new' ]]
+          mirror=https://github.com/speedy005/oscam-git.git
+          source_url=https://git.streamboard.info/common/oscam.git
+          remote_sha() {
+            local line
+            line="$(git ls-remote --exit-code "$1" "refs/heads/$2")" || return 1
+            [[ "$line" == *$'\t'"refs/heads/$2" ]] || return 1
+            local sha="${line%%$'\t'*}"
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || return 1
+            printf '%s' "$sha"
+          }
+          match() {
+            local actual
+            actual="$(remote_sha "$1" "$2")"
+            [[ -n "$3" && "$actual" == "$3" ]] || { echo "::error::Remote $2 changed or unavailable"; exit 1; }
+          }
 
-          git fetch --no-tags origin \
-            refs/heads/oscam-gitlab:refs/remotes/origin/oscam-gitlab
-
-          git fetch --no-tags \
-            https://github.com/speedy005/oscam-git.git \
-            refs/heads/master:refs/remotes/upstream/master
-
-          OLD="$(git rev-parse origin/oscam-gitlab)"
-          NEW="$(git rev-parse upstream/master)"
-
-          if [ "$OLD" = "$NEW" ]; then
-            echo "Upstream is already up to date."
-            exit 0
+          [[ "$GITHUB_REF" == refs/heads/master ]]
+          retry_read() {
+            "$@" && return 0
+            sleep 5
+            "$@"
+          }
+          retry_read git fetch --no-tags origin refs/heads/master:refs/remotes/origin/master refs/heads/oscam-gitlab:refs/remotes/origin/oscam-gitlab
+          retry_read git fetch --no-tags "$mirror" refs/heads/master:refs/remotes/upstream/master
+          base=$(git rev-parse origin/master)
+          old=$(git rev-parse origin/oscam-gitlab)
+          new=$(git rev-parse upstream/master)
+          [[ "$base" == "$GITHUB_SHA" && "$(git rev-parse HEAD)" == "$base" ]]
+          match "$source_url" master "$new"
+          match "$mirror" master "$new"
+          if [[ "$old" != "$new" ]]; then
+            git merge-base --is-ancestor "$old" "$new" || { echo '::error::History diverged'; exit 1; }
+            git diff --quiet "$old" "$new" -- .github .gitmodules .gitattributes || { echo '::error::Protected files changed'; exit 1; }
+            sensitive=$(git rev-list --full-history "$old..$new" -- .github .gitmodules .gitattributes)
+            [[ -z "$sensitive" ]]
+            open="$(gh api --hostname github.com --method GET "repos/$GITHUB_REPOSITORY/pulls?state=open&head=speedy005%3Aoscam-gitlab&per_page=100")"
+            jq -e 'type=="array" and length==0' <<<"$open" >/dev/null || { echo "::error::Existing PR must be reviewed before advancing tracking"; exit 1; }
+            match origin master "$base"
+            match origin oscam-gitlab "$old"
+            match "$mirror" master "$new"
+            match "$source_url" master "$new"
+            git push origin "$new:refs/heads/oscam-gitlab"
           fi
+          match origin oscam-gitlab "$new"
+          match origin master "$base"
+          echo "upstream=$new" >> "$GITHUB_OUTPUT"
 
-          if ! git merge-base --is-ancestor "$OLD" "$NEW"; then
-            echo "::error::History diverged. Manual review required."
-            exit 1
-          fi
-
-          if ! git diff --quiet "$OLD" "$NEW" -- .github; then
-            echo "::error::GitHub configuration changed. Review required."
-            exit 1
-          fi
-
-          git push origin "${NEW}:refs/heads/oscam-gitlab"
-
-          echo "Tracking branch updated. Review before merging."
-
-      - name: Open review request if needed
+      - name: Reconcile review request
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          TIP: ${{ steps.tracking.outputs.upstream }}
+          PR_CREDENTIAL: ${{ secrets.EMU_PR_TOKEN }}
+          TRUSTED_ID: ${{ vars.EMU_802_TRUSTED_ID }}
         run: |
           set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0
+          [[ "$GITHUB_REPOSITORY" == 'speedy005/oscam-emu-new' ]]
+          mirror=https://github.com/speedy005/oscam-git.git
+          source_url=https://git.streamboard.info/common/oscam.git
+          remote_sha() {
+            local line
+            line="$(git ls-remote --exit-code "$1" "refs/heads/$2")" || return 1
+            [[ "$line" == *$'\t'"refs/heads/$2" ]] || return 1
+            local sha="${line%%$'\t'*}"
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || return 1
+            printf '%s' "$sha"
+          }
+          match() {
+            local actual
+            actual="$(remote_sha "$1" "$2")"
+            [[ -n "$3" && "$actual" == "$3" ]] || { echo "::error::Remote $2 changed or unavailable"; exit 1; }
+          }
 
-          git fetch --no-tags origin \
-            refs/heads/master:refs/remotes/origin/master \
-            refs/heads/oscam-gitlab:refs/remotes/origin/oscam-gitlab
-
-          if git merge-base --is-ancestor origin/oscam-gitlab origin/master; then
-            echo "No upstream commits awaiting review."
+          [[ "$GITHUB_REF" == refs/heads/master && "$TIP" =~ ^[0-9a-f]{40}$ ]]
+          check_refs() {
+            match origin master "$GITHUB_SHA"
+            match origin oscam-gitlab "$TIP"
+            match "$mirror" master "$TIP"
+            match "$source_url" master "$TIP"
+          }
+          check_refs
+          if git merge-base --is-ancestor "$TIP" "$GITHUB_SHA"; then
+            echo "Already integrated $TIP"
             exit 0
+          else
+            rc=$?
+            [[ $rc == 1 ]] || exit "$rc"
           fi
-
-          existing="$(gh pr list --repo "$GITHUB_REPOSITORY" \
-            --base master --head oscam-gitlab --state open \
-            --json number --jq '.[0].number // empty')"
-
-          if [ -n "$existing" ]; then
-            echo "Review request #$existing already exists."
-            exit 0
+          path="repos/$GITHUB_REPOSITORY/pulls"
+          lookup() {
+            gh api --hostname github.com --method GET "$path?state=open&head=speedy005%3Aoscam-gitlab&per_page=100"
+          }
+          items="$(lookup)"
+          jq -e 'type == "array"' <<<"$items" >/dev/null
+          if [[ "$(jq length <<<"$items")" == 0 ]]; then
+            echo "Review: https://github.com/$GITHUB_REPOSITORY/compare/master...oscam-gitlab" >> "$GITHUB_STEP_SUMMARY"
+            closed="$(gh api --hostname github.com --method GET "$path?state=closed&head=speedy005%3Aoscam-gitlab&base=master&per_page=100")"
+            jq -e --arg tip "$TIP" 'type=="array" and all(.[]; .head.sha!=$tip)' <<<"$closed" >/dev/null || { echo "::error::Already closed PR for this revision. Manual review required."; exit 1; }
+            [[ "$(jq length <<<"$closed")" -lt 100 ]]
+            check_refs
+            [[ "$TRUSTED_ID" == 67871007 && -n "$PR_CREDENTIAL" ]] || { echo "::error::Missing PR identity"; exit 1; }
+            GH_TOKEN="$PR_CREDENTIAL" gh api --hostname github.com --method GET user | jq -e '.login=="speedy005" and .id==67871007' >/dev/null
+            check_refs
+            GH_TOKEN="$PR_CREDENTIAL" gh api --hostname github.com --method POST "$path" -f base=master -f head=oscam-gitlab \
+              -F draft=true -f title="Review upstream OSCam changes" -f body="EMU 802. Review commit $TIP and all required checks." | jq -e '.draft==true and .user.id==67871007 and .auto_merge==null' >/dev/null
+            items="$(lookup)"
           fi
+          jq -e --arg repo "$GITHUB_REPOSITORY" --arg tip "$TIP" --arg base "$GITHUB_SHA" '
+            type=="array" and length==1 and (.[0] | .state=="open" and .user.id==67871007 and .head.repo.full_name==$repo
+            and .base.repo.full_name==$repo and .base.ref=="master" and .head.ref=="oscam-gitlab"
+            and .head.sha==$tip and .base.sha==$base and .auto_merge==null and (.number>0))' <<<"$items" >/dev/null
+          check_refs
+          echo "Verified open PR #$(jq -r '.[0].number' <<<"$items") for $TIP" >> "$GITHUB_STEP_SUMMARY"
 
-          gh pr create --repo "$GITHUB_REPOSITORY" \
-            --base master --head oscam-gitlab \
-            --title "Review upstream OSCam changes" \
-            --body "Tracking branch updated. Review the changes and required checks before merging."
+      - name: Report blocked synchronization
+        if: failure()
+        run: echo "::error::EMU 802 sync stopped. Inspect the failed step and verify tracking and PR before retry."

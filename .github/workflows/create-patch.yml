@@ -27,6 +27,7 @@ concurrency:
 
 jobs:
   create-patch:
+    if: github.repository == 'speedy005/oscam-emu-new' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
 
     env:
@@ -62,27 +63,42 @@ jobs:
             exit 1
           fi
 
-          echo "Upstream URL: ${UPSTREAM_URL}"
           echo "Upstream branch: ${UPSTREAM_BRANCH}"
 
           git remote remove upstream 2>/dev/null || true
-          git remote add upstream "${UPSTREAM_URL}"
+          git check-ref-format "refs/heads/${UPSTREAM_BRANCH}"
+          git remote add -- upstream "${UPSTREAM_URL}"
 
-          git fetch --no-tags --depth=1 upstream \
+          git fetch --no-tags upstream \
             "+refs/heads/${UPSTREAM_BRANCH}:refs/remotes/upstream/${UPSTREAM_BRANCH}"
 
       - name: Create patch
+        id: candidate
         run: |
           set -euo pipefail
 
+          [[ "$(git rev-parse --is-shallow-repository)" == false ]]
+          git rev-list --count HEAD
+          BASE_SHA="$(git rev-parse --verify "refs/remotes/upstream/${UPSTREAM_BRANCH}^{commit}")"
+          TARGET_SHA="$(git rev-parse --verify HEAD)"
+          echo "Base $BASE_SHA / target $TARGET_SHA"
+          if ! git merge-base --is-ancestor "$BASE_SHA" "$TARGET_SHA"; then
+            echo "::error::Upstream revision has not been merged. Manual review required."
+            exit 1
+          fi
           VERSION="$(bash ./config.sh --oscam-version)"
           COMMIT="$(bash ./config.sh --oscam-commit)"
+          [[ "$VERSION" =~ ^[0-9A-Za-z._+-]+-802$ && "$COMMIT" =~ ^[0-9a-f]{8}$ ]]
           PATCH_DATE="$(date '+%Y-%m-%d %H:%M:%S %Z (%:z)')"
 
           PATCH_FILE="emu/oscam-emu.patch"
-          TEMP_PATCH="$(mktemp)"
+          [[ -d emu && ! -L emu && ! -L "$PATCH_FILE" ]]
+          [[ ! -e "$PATCH_FILE" || -f "$PATCH_FILE" ]]
+          git -C emu diff --cached --quiet HEAD --
+          TEMP_PATCH="$(mktemp emu/.candidate.XXXXXXXX)"
 
-          trap 'rm -f "$TEMP_PATCH"' EXIT
+          TEST_DIR="$(mktemp -d)"
+          trap 'rm -f "$TEMP_PATCH"; rm -rf "$TEST_DIR"' EXIT
 
           {
             printf 'patch version: %s (%s)\n' "$VERSION" "$COMMIT"
@@ -90,28 +106,45 @@ jobs:
             printf '%s\n' '---'
 
             git diff --binary --full-index \
-              "upstream/${UPSTREAM_BRANCH}" HEAD -- . \
+              "$BASE_SHA" "$TARGET_SHA" -- . \
               ':!.github' \
               ':!.gitlab' \
               ':!emu'
           } > "$TEMP_PATCH"
 
-          if [ -f "$PATCH_FILE" ] && \
-            diff -q \
-              <(sed '/^patch date:/d' "$PATCH_FILE") \
-              <(sed '/^patch date:/d' "$TEMP_PATCH") \
-              >/dev/null; then
+          # Apply the complete candidate to an isolated index, including binary changes.
+          (
+            export GIT_INDEX_FILE="$TEST_DIR/index"
+            git read-tree "$BASE_SHA"
+            git apply --cached --check "$TEMP_PATCH"
+            git apply --cached "$TEMP_PATCH"
+            git diff --cached --exit-code --stat "$TARGET_SHA" -- . \
+              ':!.github' ':!.gitlab' ':!emu'
+            git apply --cached --reverse --check "$TEMP_PATCH"
+          )
+          echo "Patch application and target comparison passed."
 
-            echo "Patch is already up to date."
-
-          else
-            cp "$TEMP_PATCH" "$PATCH_FILE"
-            echo "Patch successfully created."
+          if [[ -f "$PATCH_FILE" ]]; then
+            sed '/^patch date:/d' "$PATCH_FILE" > "$TEST_DIR/old"
+            sed '/^patch date:/d' "$TEMP_PATCH" > "$TEST_DIR/new"
+            if cmp -s "$TEST_DIR/old" "$TEST_DIR/new"; then
+              echo "Patch is already up to date."
+              exit 0
+            else
+              status=$?
+              [[ "$status" == 1 ]] || exit "$status"
+            fi
           fi
-
+          HASH="$(git hash-object --no-filters "$TEMP_PATCH")"
+          chmod 644 "$TEMP_PATCH"
+          mv -T "$TEMP_PATCH" "$PATCH_FILE"
           echo "OSCAM_VERSION=${VERSION}" >> "$GITHUB_ENV"
+          echo "verified=$HASH" >> "$GITHUB_OUTPUT"
 
       - name: Commit and push oscam-emu.patch
+        if: success() && steps.candidate.outputs.verified != ''
+        env:
+          VERIFIED: ${{ steps.candidate.outputs.verified }}
         working-directory: emu
         run: |
           set -euo pipefail
@@ -119,12 +152,18 @@ jobs:
           git config --local user.name "oscam-emu-bot"
           git config --local user.email "187860193+oscam-emu-bot@users.noreply.github.com"
 
-          git add oscam-emu.patch
-
-          if git diff --cached --quiet; then
-            echo "No patch changes to commit."
-          else
-            git commit -m "Sync patch with ${OSCAM_VERSION}"
-            git push origin HEAD:master
-            echo "Patch successfully pushed."
-          fi
+          FILE="oscam-emu.patch"
+          [[ -f "$FILE" && ! -L "$FILE" && -n "$VERIFIED" ]]
+          git diff --cached --quiet HEAD --
+          git add -- "$FILE"
+          paths="$(git diff --cached --no-renames --name-only HEAD --)"
+          [[ "$paths" == "$FILE" ]]
+          staged="$(git rev-parse --verify ":$FILE")"
+          [[ "$staged" == "$VERIFIED" ]]
+          parent="$(git rev-parse HEAD)"
+          git commit -m "Sync patch with ${OSCAM_VERSION}"
+          paths="$(git diff --no-renames --name-only "$parent" HEAD --)"
+          [[ "$paths" == "$FILE" ]]
+          committed="$(git rev-parse --verify "HEAD:$FILE")"
+          [[ "$committed" == "$VERIFIED" ]]
+          git push origin HEAD:master

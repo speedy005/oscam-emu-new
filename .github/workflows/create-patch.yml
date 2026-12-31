@@ -81,6 +81,7 @@ jobs:
           git rev-list --count HEAD
           BASE_SHA="$(git rev-parse --verify "refs/remotes/upstream/${UPSTREAM_BRANCH}^{commit}")"
           TARGET_SHA="$(git rev-parse --verify HEAD)"
+          [[ "$TARGET_SHA" == "$GITHUB_SHA" ]] || { echo "::error::Master moved since trigger"; exit 1; }
           echo "Base $BASE_SHA / target $TARGET_SHA"
           if ! git merge-base --is-ancestor "$BASE_SHA" "$TARGET_SHA"; then
             echo "::error::Upstream revision has not been merged. Manual review required."
@@ -168,4 +169,21 @@ jobs:
           [[ "$paths" == "$FILE" ]]
           committed="$(git rev-parse --verify "HEAD:$FILE")"
           [[ "$committed" == "$VERIFIED" ]]
-          git push origin HEAD:master
+          # Only a single, independent sibling publication may be carried forward.
+          if ! git push origin HEAD:master; then
+            git fetch --no-tags origin refs/heads/master
+            remote=$(git rev-parse FETCH_HEAD)
+            [[ "$(git show -s --format=%P "$remote")" == "$parent" ]]
+            [[ "$(git diff --no-renames --name-only "$parent" "$remote")" == "oscam-emu-803.patch" ]]
+            [[ "$(git ls-tree "$remote" -- oscam-emu-803.patch | cut -d' ' -f1)" == 100644 ]]
+            staged_commit=$(git rev-parse HEAD)
+            git switch --detach "$remote"
+            git restore --source="$staged_commit" --staged --worktree -- "$FILE"
+            [[ "$(git diff --cached --no-renames --name-only HEAD --)" == "$FILE" ]]
+            [[ "$(git rev-parse ":$FILE")" == "$VERIFIED" ]]
+            git commit -m "Sync patch with ${OSCAM_VERSION}"
+            [[ "$(git diff --no-renames --name-only "$remote" HEAD --)" == "$FILE" ]]
+            [[ "$(git rev-parse "HEAD:$FILE")" == "$VERIFIED" ]]
+            git push origin HEAD:master
+          fi
+          [[ "$(git ls-remote --exit-code origin refs/heads/master | cut -f1)" == "$(git rev-parse HEAD)" ]]

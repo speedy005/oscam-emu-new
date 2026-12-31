@@ -3,7 +3,7 @@ name: sync gitlab
 on:
   workflow_dispatch:
   schedule:
-    - cron: '7,22,37,52 * * * *'
+    - cron: '13,28,43,58 * * * *'
 
 permissions:
   contents: write
@@ -47,8 +47,8 @@ jobs:
           }
           match() {
             local actual
-            actual="$(remote_sha "$1" "$2")"
-            [[ -n "$3" && "$actual" == "$3" ]] || { echo "::error::Remote $2 changed or unavailable"; exit 1; }
+            actual="$(remote_sha "$1" "$2")" || { echo "::error::Cannot read $1 refs/heads/$2"; exit 1; }
+            [[ -n "$3" && "$actual" == "$3" ]] || { echo "::error::Remote $1 refs/heads/$2 changed expected=$3 actual=$actual"; exit 1; }
           }
 
           [[ "$GITHUB_REF" == refs/heads/master ]]
@@ -58,11 +58,44 @@ jobs:
             "$@"
           }
           retry_read git fetch --no-tags origin refs/heads/master:refs/remotes/origin/master refs/heads/oscam-gitlab:refs/remotes/origin/oscam-gitlab
-          retry_read git fetch --no-tags "$mirror" refs/heads/master:refs/remotes/upstream/master
           base=$(git rev-parse origin/master)
           old=$(git rev-parse origin/oscam-gitlab)
-          new=$(git rev-parse upstream/master)
           [[ "$base" == "$GITHUB_SHA" && "$(git rev-parse HEAD)" == "$base" ]]
+          # Wait only for a proven fast-forward gap. Never use Streamboard as push input.
+          previous=$old
+          for attempt in 1 2 3; do
+            retry_read git fetch --no-tags "$mirror" refs/heads/master:refs/remotes/upstream/master
+            new=$(git rev-parse upstream/master)
+            git merge-base --is-ancestor "$previous" "$new" || { echo "::error::Mirror history regressed or diverged $previous -> $new"; exit 1; }
+            previous=$new
+            source_tip=$(retry_read remote_sha "$source_url" master)
+            echo "Attempt $attempt Streamboard=$source_tip oscam-git=$new tracking=$old"
+            if [[ "$source_tip" == "$new" ]]; then
+              break
+            fi
+            if [[ "$attempt" != 3 ]]; then
+              sleep 45
+              continue
+            fi
+            retry_read git fetch --no-tags "$source_url" refs/heads/master
+            [[ "$(git rev-parse FETCH_HEAD)" == "$source_tip" ]]
+            git merge-base --is-ancestor "$old" "$new" && git merge-base --is-ancestor "$new" "$source_tip" || {
+              echo "::error::Tracking, mirror and source are not a fast-forward chain"
+              exit 1
+            }
+            match origin master "$base"
+            match origin oscam-gitlab "$old"
+            match "$mirror" master "$new"
+            match "$source_url" master "$source_tip"
+            if [[ "$GITHUB_EVENT_NAME" != schedule ]]; then
+              echo "::error::Mirror behind Streamboard. Retry after mirror synchronization."
+              exit 1
+            fi
+            echo "::warning::Deferred until next scheduled check. Mirror $new behind Streamboard $source_tip"
+            echo "Deferred. No tracking or PR update. Mirror $new behind Streamboard $source_tip" >> "$GITHUB_STEP_SUMMARY"
+            echo "deferred=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          done
           match "$source_url" master "$new"
           match "$mirror" master "$new"
           if [[ "$old" != "$new" ]]; then
@@ -83,6 +116,7 @@ jobs:
           echo "upstream=$new" >> "$GITHUB_OUTPUT"
 
       - name: Reconcile review request
+        if: steps.tracking.outputs.deferred != 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -105,8 +139,8 @@ jobs:
           }
           match() {
             local actual
-            actual="$(remote_sha "$1" "$2")"
-            [[ -n "$3" && "$actual" == "$3" ]] || { echo "::error::Remote $2 changed or unavailable"; exit 1; }
+            actual="$(remote_sha "$1" "$2")" || { echo "::error::Cannot read $1 refs/heads/$2"; exit 1; }
+            [[ -n "$3" && "$actual" == "$3" ]] || { echo "::error::Remote $1 refs/heads/$2 changed expected=$3 actual=$actual"; exit 1; }
           }
 
           [[ "$GITHUB_REF" == refs/heads/master && "$TIP" =~ ^[0-9a-f]{40}$ ]]

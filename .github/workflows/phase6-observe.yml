@@ -39,25 +39,93 @@ jobs:
       env:
         BASE: ${{ github.event.pull_request.base.sha }}
         TIP: ${{ github.event.pull_request.head.sha }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        REVIEW_SHA256: ${{ vars.EMU_802_PHASE6A_REVIEW_SHA256 }}
       run: |
         set -euo pipefail
         python3 -I - <<'PY'
-        import os,subprocess
+        """Embedded in Phase 6A security. No writes, no secrets, no PR code execution."""
+        import hashlib,json,os,re,subprocess
+        REPOS={'speedy005/oscam-emu-new':'1510341526','speedy005/oscam-emu-803':'1516713964'}
+
+        # Every entry is a candidate for human review, never a source-code approval.
+        REVIEWABLE = {
+            'README.md','README.build','README.config','README.dvbapi_protocol',
+            'tests.c','module-webif.c','webif/cacheex/cacheex.html',
+            'webif/cacheex/cacheex_tablerow.html','webif/cacheexaio/cacheex.html',
+            'webif/cacheexaio/cacheex_tablerow.html','webif/cacheexaio/cacheex_tablerow_stats.html',
+            'webif/include/jscript.js',
+        }
         def git(*args):
-            return subprocess.check_output(['git',*args])
-        base,tip=os.environ['BASE'],os.environ['TIP']
-        allowed={b'globals.h',b'module-webif.c',b'webif/cacheex/cacheex.html',b'webif/cacheex/cacheex_tablerow.html',b'webif/cacheexaio/cacheex.html',b'webif/cacheexaio/cacheex_tablerow.html',b'webif/cacheexaio/cacheex_tablerow_stats.html',b'webif/include/jscript.js'}
+            return subprocess.check_output(['git','--no-replace-objects',*args])
+        def oid(s):
+            if not re.fullmatch('[a-f0-9]{40}',s):raise SystemExit('Invalid Git object ID')
+            return s
+        def version_only(before,after):
+            pattern=rb'(?m)^#define[ \t]+CS_VERSION[ \t]+"[0-9]+\.[0-9]+\.[0-9]+-[0-9]+(?:-80[23])?"(?=\r?$)'
+            a,na=re.subn(pattern,b'@VERSION@',before)
+            b,nb=re.subn(pattern,b'@VERSION@',after)
+            return na==nb==1 and a==b
         def inspect(a,b):
-            raw=git('diff','--raw','--no-renames','-z',a,b).split(b'\0')[:-1]
-            if not raw or len(raw)%2:raise SystemExit('Missing diff')
+            raw=git('diff','--raw','--no-abbrev','--no-renames','--no-ext-diff','-z',a,b,'--').split(b'\0')
+            if not raw or raw.pop()!=b'' or not raw or len(raw)%2:raise SystemExit('Missing or malformed diff')
+            rows=[]
             for meta,path in zip(raw[::2],raw[1::2]):
-                if not (meta.startswith(b':100644 100644 ') and meta.endswith(b' M') and path in allowed):raise SystemExit('Manual review required')
-                if git('diff','--numstat',a,b,'--',path.decode()).startswith(b'-'):raise SystemExit('Binary')
-        inspect(base,'HEAD')
-        for c in git('rev-list',base+'..'+tip).decode().splitlines():
-            parents=git('show','-s','--format=%P',c).decode().split()
-            if len(parents)!=1:raise SystemExit('Unexpected parent count')
-            inspect(parents[0],c)
+                name=path.decode('ascii')
+                mode0,mode1,old,new,status=meta.decode('ascii').split()
+                if (mode0,mode1,status)!=(':100644','100644','M'):
+                    raise SystemExit('Blocked file type or status '+ascii(name))
+                if name!='globals.h' and name not in REVIEWABLE:
+                    rows.append([name,'BLOCK',old,new])
+                    continue
+                if git('diff','--no-ext-diff','--no-textconv','--numstat',a,b,'--',name).startswith(b'-'):
+                    raise SystemExit('Binary change '+ascii(name))
+                x,y=[git('cat-file','blob',oid(h)) for h in (old,new)]
+                for data in (x,y):
+                    if b'\0' in data:raise SystemExit('Binary data')
+                    data.decode('utf-8')
+                kind='REVIEW'
+                if name=='globals.h':kind='VERSION' if version_only(x,y) else 'BLOCK'
+                rows.append([name,kind,old,new])
+            return rows
+        def evidence_for(env):
+            base,tip=oid(env['BASE']),oid(env['TIP'])
+            head=oid(git('rev-parse','HEAD').decode().strip())
+            repo,pr=env['GITHUB_REPOSITORY'],env['PR_NUMBER']
+            if repo not in REPOS or REPOS[repo]!=env['GITHUB_REPOSITORY_ID'] or not re.fullmatch('[1-9][0-9]*',pr):
+                raise SystemExit('Invalid repository or PR')
+            if head!=env['GITHUB_SHA'] or git('show','-s','--format=%P',head).decode().split()!=[base,tip]:
+                raise SystemExit('Unexpected test merge parents')
+            if git('rev-parse','--is-shallow-repository').strip()!=b'false':raise SystemExit('Shallow history')
+            if git('merge-tree','--write-tree',base,tip).strip()!=git('rev-parse','HEAD^{tree}').strip():
+                raise SystemExit('Unexpected merge result')
+            changes=[[base,head,inspect(base,head)]]
+            commits=git('rev-list','--reverse',base+'..'+tip).decode().splitlines()
+            if not commits:raise SystemExit('No upstream changes')
+            for c in commits:
+                parents=git('show','-s','--format=%P',oid(c)).decode().split()
+                if len(parents)!=1:raise SystemExit('Unexpected parent count')
+                changes.append([parents[0],c,inspect(oid(parents[0]),c)])
+            blocked=sorted({path for _,_,rows in changes for path,kind,_,_ in rows if kind=='BLOCK'})
+            if blocked:
+                raise SystemExit('Critical or unclassified paths blocked: '+ascii(blocked))
+            return {'policy':'phase6a-review-v2','repo':repo,'repo_id':REPOS[repo],'pr':pr,
+                    'base':base,'tip':tip,'test':head,'tree':oid(git('rev-parse','HEAD^{tree}').decode().strip()),
+                    'changes':changes}
+
+        def review_digest(evidence):
+            encoded=json.dumps(evidence,sort_keys=True,separators=(',',':')).encode('ascii')
+            return hashlib.sha256(encoded).hexdigest()
+
+        def check(env):
+            evidence=evidence_for(env)
+            digest=review_digest(evidence)
+            print('Review SHA256',digest)
+            print('Review required for',evidence['repo'],evidence['pr'],evidence['base'],evidence['tip'],evidence['test'],evidence['tree'])
+            if env.get('REVIEW_SHA256')!=digest:
+                raise SystemExit('Manual approval required for this exact review SHA256')
+            print('Exact review confirmed. All remaining Phase 6A checks are required.')
+        if __name__=='__main__':check(os.environ)
         PY
   integrity:
     name: EMU 802 integrity

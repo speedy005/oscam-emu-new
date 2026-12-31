@@ -1,0 +1,143 @@
+name: Phase 6 observation EMU 802
+'on':
+  pull_request:
+    branches:
+    - master
+    types:
+    - opened
+    - synchronize
+    - reopened
+    - ready_for_review
+permissions:
+  contents: read
+jobs:
+  security:
+    if: github.repository == 'speedy005/oscam-emu-new' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'oscam-gitlab' && github.event.pull_request.draft == false
+    name: EMU 802 security
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+    - name: Validate event and authenticated author ID
+      env:
+        ID: ${{ vars.EMU_802_TRUSTED_ID }}
+        AUTHOR: ${{ github.event.pull_request.user.id }}
+        HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        DRAFT: ${{ github.event.pull_request.draft }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        [[ "$GITHUB_REPOSITORY" == 'speedy005/oscam-emu-new' && "$HEAD_REPO" == "$GITHUB_REPOSITORY" ]]
+        [[ "$GITHUB_HEAD_REF" == oscam-gitlab && "$GITHUB_BASE_REF" == master && "$DRAFT" == false ]]
+        [[ "$ID" =~ ^[1-9][0-9]*$ && "$ID" == "$AUTHOR" ]]
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      with:
+        fetch-depth: '0'
+        persist-credentials: false
+        ref: ${{ github.sha }}
+    - name: Restricted observation profile
+      shell: bash
+      env:
+        BASE: ${{ github.event.pull_request.base.sha }}
+        TIP: ${{ github.event.pull_request.head.sha }}
+      run: |
+        set -euo pipefail
+        python3 -I - <<'PY'
+        import os,subprocess
+        def git(*args):
+            return subprocess.check_output(['git',*args])
+        base,tip=os.environ['BASE'],os.environ['TIP']
+        allowed={b'globals.h',b'module-webif.c',b'webif/cacheex/cacheex.html',b'webif/cacheex/cacheex_tablerow.html',b'webif/cacheexaio/cacheex.html',b'webif/cacheexaio/cacheex_tablerow.html',b'webif/cacheexaio/cacheex_tablerow_stats.html',b'webif/include/jscript.js'}
+        def inspect(a,b):
+            raw=git('diff','--raw','--no-renames','-z',a,b).split(b'\0')[:-1]
+            if not raw or len(raw)%2:raise SystemExit('Missing diff')
+            for meta,path in zip(raw[::2],raw[1::2]):
+                if not (meta.startswith(b':100644 100644 ') and meta.endswith(b' M') and path in allowed):raise SystemExit('Manual review required')
+                if git('diff','--numstat',a,b,'--',path.decode()).startswith(b'-'):raise SystemExit('Binary')
+        inspect(base,'HEAD')
+        for c in git('rev-list',base+'..'+tip).decode().splitlines():
+            parents=git('show','-s','--format=%P',c).decode().split()
+            if len(parents)!=1:raise SystemExit('Unexpected parent count')
+            inspect(parents[0],c)
+        PY
+  integrity:
+    name: EMU 802 integrity
+    needs: security
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      with:
+        fetch-depth: '0'
+        persist-credentials: false
+        ref: ${{ github.sha }}
+    - shell: bash
+      env:
+        BASE: ${{ github.event.pull_request.base.sha }}
+        TIP: ${{ github.event.pull_request.head.sha }}
+      run: |
+        set -euo pipefail
+        [[ "$(git rev-parse --is-shallow-repository)" == false ]]
+        git fsck --full --no-dangling
+        [[ "$(git show -s --format=%P HEAD)" == "$BASE $TIP" ]]
+        [[ "$(git merge-tree --write-tree "$BASE" "$TIP")" == "$(git rev-parse HEAD^{tree})" ]]
+        verify() {
+          local value
+          value=$(git ls-remote --exit-code "$1" "refs/heads/$2")
+          [[ "$value" == "$3"$'\t'"refs/heads/$2" ]]
+        }
+        verify origin master "$BASE"
+        verify origin oscam-gitlab "$TIP"
+        verify https://github.com/speedy005/oscam-git.git master "$TIP"
+        verify https://git.streamboard.info/common/oscam.git master "$TIP"
+  patch:
+    name: EMU 802 patch
+    needs: integrity
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      with:
+        fetch-depth: '0'
+        persist-credentials: false
+        ref: ${{ github.sha }}
+    - shell: bash
+      env:
+        BASE: ${{ github.event.pull_request.base.sha }}
+        TIP: ${{ github.event.pull_request.head.sha }}
+      run: |
+        set -euo pipefail
+        file="$RUNNER_TEMP/oscam-emu.patch"
+        git diff --binary --full-index "$TIP" HEAD -- . ':!.github' ':!.gitlab' ':!emu' > "$file"
+        test -s "$file"
+        sha256sum "$file"
+        export GIT_INDEX_FILE="$RUNNER_TEMP/phase6-index"
+        git read-tree "$TIP"
+        git apply --cached --check "$file"
+        git apply --cached "$file"
+        git diff --cached --quiet HEAD -- . ':!.github' ':!.gitlab' ':!emu'
+        git apply --cached --reverse --check "$file"
+        git apply --cached --reverse "$file"
+        git diff --cached --quiet "$TIP" --
+  build:
+    name: EMU 802 build
+    needs: integrity
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      with:
+        fetch-depth: '0'
+        persist-credentials: false
+        ref: ${{ github.sha }}
+    - shell: bash
+      run: |
+        set -euo pipefail
+        ./config.sh --enable all --disable WITH_SOFTCAM
+        make -j2
+        python3 -I - <<'PY'
+        from pathlib import Path
+        import hashlib
+        bins=[p for p in Path('Distribution').glob('oscam-*-802@*') if p.is_file() and not p.is_symlink() and p.read_bytes()[:4]==b'\x7fELF']
+        if not bins:raise SystemExit('Missing ELF')
+        for p in bins:print(hashlib.sha256(p.read_bytes()).hexdigest())
+        PY

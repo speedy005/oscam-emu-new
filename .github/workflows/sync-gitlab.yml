@@ -39,6 +39,38 @@ jobs:
           [[ "$GITHUB_REPOSITORY" == 'speedy005/oscam-emu-new' ]]
           mirror=https://github.com/speedy005/oscam-git.git
           source_url=https://git.streamboard.info/common/oscam.git
+          verify_master() {
+            [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" && "$(git rev-parse origin/master)" == "$GITHUB_SHA" ]]
+            gh api --hostname github.com --method GET "repos/$GITHUB_REPOSITORY/git/ref/heads/master" |
+              jq -e --arg sha "$GITHUB_SHA" '.ref=="refs/heads/master" and .object.type=="commit" and .object.sha==$sha' >/dev/null
+            match origin master "$GITHUB_SHA"
+          }
+          verify_base() {
+            local listed="$1" cached cursor parent delta
+            verify_master
+            cached=$(jq -er '.[0].base.sha | select(type=="string" and test("^[0-9a-f]{40}$") and length==40)' <<<"$listed")
+            if [[ -n "$ENROLLED" ]]; then
+              jq -e --arg n "$ENROLLED" 'length==1 and (.[0] | .draft==true and (.number|tostring)==$n)' <<<"$listed" >/dev/null
+            fi
+            [[ "$cached" != "$GITHUB_SHA" ]] || return 0
+            # Only an enrolled draft with a proven workflow-only first-parent gap.
+            jq -e --arg n "$ENROLLED" --arg repo "$GITHUB_REPOSITORY" '
+              length==1 and (.[0] | .draft==true and (.number|tostring)==$n and
+              .base.ref=="master" and .base.repo.full_name==$repo and .auto_merge==null)' <<<"$listed" >/dev/null
+            git merge-base --is-ancestor "$cached" "$GITHUB_SHA"
+            cursor=$GITHUB_SHA
+            while [[ "$cursor" != "$cached" ]]; do
+              parent=$(git rev-parse --verify "$cursor^1")
+              delta=$(git diff-tree --no-commit-id --no-renames --raw -r "$parent" "$cursor")
+              [[ -n "$delta" ]]
+              while IFS= read -r entry; do
+                [[ "$entry" =~ ^:100644\ 100644\ [0-9a-f]+\ [0-9a-f]+\ M[[:space:]]\.github/workflows/(sync-gitlab|create-patch|phase6-observe)\.yml$ ]] ||
+                  { echo "::error::Unverified master change $cursor"; exit 1; }
+              done <<<"$delta"
+              cursor=$parent
+            done
+            echo "::notice::Verified workflow-only PR base gap $cached..$GITHUB_SHA"
+          }
           remote_sha() {
             local line
             line="$(git ls-remote --exit-code "$1" "refs/heads/$2")" || return 1
@@ -107,11 +139,13 @@ jobs:
             [[ -z "$sensitive" ]]
             open="$(gh api --hostname github.com --method GET "repos/$GITHUB_REPOSITORY/pulls?state=open&head=speedy005%3Aoscam-gitlab&per_page=100")"
             jq -e 'type=="array"' <<<"$open" >/dev/null
+            if [[ "$(jq length <<<"$open")" == 0 && -n "$FOLLOW_PR" ]]; then exit 1; fi
             if [[ "$(jq length <<<"$open")" != 0 ]]; then
-              jq -e --arg repo "$GITHUB_REPOSITORY" --arg tip "$old" --arg base "$base" '
+              ENROLLED="$FOLLOW_PR" verify_base "$open"
+              jq -e --arg repo "$GITHUB_REPOSITORY" --arg tip "$old" '
                 length==1 and (.[0] | .state=="open" and .user.id==67871007 and .auto_merge==null
                 and .head.repo.full_name==$repo and .head.ref=="oscam-gitlab" and .head.sha==$tip
-                and .base.repo.full_name==$repo and .base.ref=="master" and .base.sha==$base
+                and .base.repo.full_name==$repo and .base.ref=="master" and (.base.sha|type=="string")
                 and (.number|type=="number" and .>0) and (.draft|type=="boolean"))' <<<"$open" >/dev/null
               number=$(jq -r '.[0].number' <<<"$open")
               if [[ "$FOLLOW_PR" != "$number" || "$(jq '.[0].draft' <<<"$open")" != true ]]; then
@@ -130,11 +164,12 @@ jobs:
             if [[ -n "${number:-}" ]]; then
               [[ "$(git remote get-url --push origin)" == "https://github.com/$GITHUB_REPOSITORY" || "$(git remote get-url --push origin)" == "https://github.com/$GITHUB_REPOSITORY.git" ]]
               gh api --hostname github.com --method GET "repos/$GITHUB_REPOSITORY/pulls/$number" |
-                jq -e --argjson before "$open" '(.|[.id,.state,.draft,.auto_merge,.head.sha,.base.sha,.base.ref,.head.ref,.user.id]) ==
-                   ($before[0]|[.id,.state,.draft,.auto_merge,.head.sha,.base.sha,.base.ref,.head.ref,.user.id])' >/dev/null
+                jq -e --argjson before "$open" '(.|[.id,.state,.draft,.auto_merge,.head.sha,.base.sha,.base.ref,.head.ref,.user.id,.number,.base.repo.full_name,.head.repo.full_name]) ==
+                   ($before[0]|[.id,.state,.draft,.auto_merge,.head.sha,.base.sha,.base.ref,.head.ref,.user.id,.number,.base.repo.full_name,.head.repo.full_name])' >/dev/null
               echo "::notice::FOLLOW_DRAFT #$number - verify Phase 6A for the new head. GitHub may require approval to run."
               echo "PENDING_PHASE6A PR #$number $new" >> "$GITHUB_STEP_SUMMARY"
             fi
+            verify_master
             git push origin "$new:refs/heads/oscam-gitlab"
           fi
           match origin oscam-gitlab "$new"
@@ -146,6 +181,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          FOLLOW_PR: ${{ vars.EMU_802_FOLLOW_DRAFT }}
           FOLLOW: ${{ steps.tracking.outputs.follow }}
           TIP: ${{ steps.tracking.outputs.upstream }}
           PR_CREDENTIAL: ${{ secrets.EMU_PR_TOKEN }}
@@ -156,6 +192,38 @@ jobs:
           [[ "$GITHUB_REPOSITORY" == 'speedy005/oscam-emu-new' ]]
           mirror=https://github.com/speedy005/oscam-git.git
           source_url=https://git.streamboard.info/common/oscam.git
+          verify_master() {
+            [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" && "$(git rev-parse origin/master)" == "$GITHUB_SHA" ]]
+            gh api --hostname github.com --method GET "repos/$GITHUB_REPOSITORY/git/ref/heads/master" |
+              jq -e --arg sha "$GITHUB_SHA" '.ref=="refs/heads/master" and .object.type=="commit" and .object.sha==$sha' >/dev/null
+            match origin master "$GITHUB_SHA"
+          }
+          verify_base() {
+            local listed="$1" cached cursor parent delta
+            verify_master
+            cached=$(jq -er '.[0].base.sha | select(type=="string" and test("^[0-9a-f]{40}$") and length==40)' <<<"$listed")
+            if [[ -n "$ENROLLED" ]]; then
+              jq -e --arg n "$ENROLLED" 'length==1 and (.[0] | .draft==true and (.number|tostring)==$n)' <<<"$listed" >/dev/null
+            fi
+            [[ "$cached" != "$GITHUB_SHA" ]] || return 0
+            # Only an enrolled draft with a proven workflow-only first-parent gap.
+            jq -e --arg n "$ENROLLED" --arg repo "$GITHUB_REPOSITORY" '
+              length==1 and (.[0] | .draft==true and (.number|tostring)==$n and
+              .base.ref=="master" and .base.repo.full_name==$repo and .auto_merge==null)' <<<"$listed" >/dev/null
+            git merge-base --is-ancestor "$cached" "$GITHUB_SHA"
+            cursor=$GITHUB_SHA
+            while [[ "$cursor" != "$cached" ]]; do
+              parent=$(git rev-parse --verify "$cursor^1")
+              delta=$(git diff-tree --no-commit-id --no-renames --raw -r "$parent" "$cursor")
+              [[ -n "$delta" ]]
+              while IFS= read -r entry; do
+                [[ "$entry" =~ ^:100644\ 100644\ [0-9a-f]+\ [0-9a-f]+\ M[[:space:]]\.github/workflows/(sync-gitlab|create-patch|phase6-observe)\.yml$ ]] ||
+                  { echo "::error::Unverified master change $cursor"; exit 1; }
+              done <<<"$delta"
+              cursor=$parent
+            done
+            echo "::notice::Verified workflow-only PR base gap $cached..$GITHUB_SHA"
+          }
           remote_sha() {
             local line
             line="$(git ls-remote --exit-code "$1" "refs/heads/$2")" || return 1
@@ -195,6 +263,7 @@ jobs:
           fi
           jq -e 'type == "array"' <<<"$items" >/dev/null
           if [[ "$(jq length <<<"$items")" == 0 ]]; then
+            [[ -z "$FOLLOW_PR" ]] || { echo "::error::Enrolled PR missing"; exit 1; }
             echo "Review: https://github.com/$GITHUB_REPOSITORY/compare/master...oscam-gitlab" >> "$GITHUB_STEP_SUMMARY"
             closed="$(gh api --hostname github.com --method GET "$path?state=closed&head=speedy005%3Aoscam-gitlab&base=master&per_page=100")"
             jq -e --arg tip "$TIP" 'type=="array" and all(.[]; .head.sha!=$tip)' <<<"$closed" >/dev/null || { echo "::error::Already closed PR for this revision. Manual review required."; exit 1; }
@@ -207,10 +276,11 @@ jobs:
               -F draft=true -f title="Review upstream OSCam changes" -f body="EMU 802. Review commit $TIP and all required checks." | jq -e '.draft==true and .user.id==67871007 and .auto_merge==null' >/dev/null
             items="$(lookup)"
           fi
-          jq -e --arg repo "$GITHUB_REPOSITORY" --arg tip "$TIP" --arg base "$GITHUB_SHA" '
+          ENROLLED="$FOLLOW_PR" verify_base "$items"
+          jq -e --arg repo "$GITHUB_REPOSITORY" --arg tip "$TIP" '
             type=="array" and length==1 and (.[0] | .state=="open" and .user.id==67871007 and .head.repo.full_name==$repo
             and .base.repo.full_name==$repo and .base.ref=="master" and .head.ref=="oscam-gitlab"
-            and .head.sha==$tip and .base.sha==$base and .auto_merge==null and (.number>0))' <<<"$items" >/dev/null
+            and .head.sha==$tip and (.base.sha|type=="string") and .auto_merge==null and (.number>0))' <<<"$items" >/dev/null
           check_refs
           echo "Verified open PR #$(jq -r '.[0].number' <<<"$items") for $TIP" >> "$GITHUB_STEP_SUMMARY"
 

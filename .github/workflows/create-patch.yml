@@ -121,8 +121,10 @@ jobs:
             git diff --cached --exit-code --stat "$TARGET_SHA" -- . \
               ':!.github' ':!.gitlab' ':!emu'
             git apply --cached --reverse --check "$TEMP_PATCH"
+            git apply --cached --reverse "$TEMP_PATCH"
+            git diff --cached --quiet "$BASE_SHA" --
           )
-          echo "Patch application and target comparison passed."
+          echo "Patch application, target comparison and reversal passed."
 
           if [[ -f "$PATCH_FILE" ]]; then
             sed '/^patch date:/d' "$PATCH_FILE" > "$TEST_DIR/old"

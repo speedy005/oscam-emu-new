@@ -30,6 +30,8 @@ jobs:
         id: tracking
         env:
           GH_TOKEN: ${{ github.token }}
+          FOLLOW_PR: ${{ vars.EMU_802_FOLLOW_DRAFT }}
+          TRUSTED: ${{ vars.EMU_802_TRUSTED_ID }}
         shell: bash
         run: |
           set -euo pipefail
@@ -104,11 +106,35 @@ jobs:
             sensitive=$(git rev-list --full-history "$old..$new" -- .github .gitmodules .gitattributes)
             [[ -z "$sensitive" ]]
             open="$(gh api --hostname github.com --method GET "repos/$GITHUB_REPOSITORY/pulls?state=open&head=speedy005%3Aoscam-gitlab&per_page=100")"
-            jq -e 'type=="array" and length==0' <<<"$open" >/dev/null || { echo "::error::Existing PR must be reviewed before advancing tracking"; exit 1; }
+            jq -e 'type=="array"' <<<"$open" >/dev/null
+            if [[ "$(jq length <<<"$open")" != 0 ]]; then
+              jq -e --arg repo "$GITHUB_REPOSITORY" --arg tip "$old" --arg base "$base" '
+                length==1 and (.[0] | .state=="open" and .user.id==67871007 and .auto_merge==null
+                and .head.repo.full_name==$repo and .head.ref=="oscam-gitlab" and .head.sha==$tip
+                and .base.repo.full_name==$repo and .base.ref=="master" and .base.sha==$base
+                and (.number|type=="number" and .>0) and (.draft|type=="boolean"))' <<<"$open" >/dev/null
+              number=$(jq -r '.[0].number' <<<"$open")
+              if [[ "$FOLLOW_PR" != "$number" || "$(jq '.[0].draft' <<<"$open")" != true ]]; then
+                echo "::warning::BLOCKED_REVIEW PR #$number requires manual draft enrolment. Tracking unchanged."
+                echo "BLOCKED_REVIEW PR #$number $old -> $new" >> "$GITHUB_STEP_SUMMARY"
+                echo "blocked=true" >> "$GITHUB_OUTPUT"
+                exit 1
+              fi
+              [[ "$TRUSTED" == 67871007 ]] || { echo "::error::Missing tracking identity or credential"; exit 1; }
+              echo "follow=$number" >> "$GITHUB_OUTPUT"
+            fi
             match origin master "$base"
             match origin oscam-gitlab "$old"
             match "$mirror" master "$new"
             match "$source_url" master "$new"
+            if [[ -n "${number:-}" ]]; then
+              [[ "$(git remote get-url --push origin)" == "https://github.com/$GITHUB_REPOSITORY" || "$(git remote get-url --push origin)" == "https://github.com/$GITHUB_REPOSITORY.git" ]]
+              gh api --hostname github.com --method GET "repos/$GITHUB_REPOSITORY/pulls/$number" |
+                jq -e --argjson before "$open" '(.|[.id,.state,.draft,.auto_merge,.head.sha,.base.sha,.base.ref,.head.ref,.user.id]) ==
+                   ($before[0]|[.id,.state,.draft,.auto_merge,.head.sha,.base.sha,.base.ref,.head.ref,.user.id])' >/dev/null
+              echo "::notice::FOLLOW_DRAFT #$number - verify Phase 6A for the new head. GitHub may require approval to run."
+              echo "PENDING_PHASE6A PR #$number $new" >> "$GITHUB_STEP_SUMMARY"
+            fi
             git push origin "$new:refs/heads/oscam-gitlab"
           fi
           match origin oscam-gitlab "$new"
@@ -120,6 +146,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          FOLLOW: ${{ steps.tracking.outputs.follow }}
           TIP: ${{ steps.tracking.outputs.upstream }}
           PR_CREDENTIAL: ${{ secrets.EMU_PR_TOKEN }}
           TRUSTED_ID: ${{ vars.EMU_802_TRUSTED_ID }}
@@ -163,6 +190,9 @@ jobs:
             gh api --hostname github.com --method GET "$path?state=open&head=speedy005%3Aoscam-gitlab&per_page=100"
           }
           items="$(lookup)"
+          if [[ -n "$FOLLOW" ]]; then
+            jq -e --arg n "$FOLLOW" 'length==1 and (.[0].number|tostring)==$n and .[0].draft==true' <<<"$items" >/dev/null
+          fi
           jq -e 'type == "array"' <<<"$items" >/dev/null
           if [[ "$(jq length <<<"$items")" == 0 ]]; then
             echo "Review: https://github.com/$GITHUB_REPOSITORY/compare/master...oscam-gitlab" >> "$GITHUB_STEP_SUMMARY"
@@ -185,5 +215,5 @@ jobs:
           echo "Verified open PR #$(jq -r '.[0].number' <<<"$items") for $TIP" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Report blocked synchronization
-        if: failure()
+        if: failure() && steps.tracking.outputs.blocked != 'true'
         run: echo "::error::EMU 802 sync stopped. Inspect the failed step and verify tracking and PR before retry."

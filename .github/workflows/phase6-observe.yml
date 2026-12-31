@@ -12,7 +12,7 @@ permissions:
   contents: read
 jobs:
   security:
-    if: github.repository == 'speedy005/oscam-emu-new' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'oscam-gitlab' && github.event.pull_request.draft == false
+    if: github.repository == 'speedy005/oscam-emu-new' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'oscam-gitlab'
     name: EMU 802 security
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -27,7 +27,7 @@ jobs:
       run: |
         set -euo pipefail
         [[ "$GITHUB_REPOSITORY" == 'speedy005/oscam-emu-new' && "$HEAD_REPO" == "$GITHUB_REPOSITORY" ]]
-        [[ "$GITHUB_HEAD_REF" == oscam-gitlab && "$GITHUB_BASE_REF" == master && "$DRAFT" == false ]]
+        [[ "$GITHUB_HEAD_REF" == oscam-gitlab && "$GITHUB_BASE_REF" == master && ( "$DRAFT" == false || "$DRAFT" == true ) ]]
         [[ "$ID" =~ ^[1-9][0-9]*$ && "$ID" == "$AUTHOR" ]]
     - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
       with:
@@ -40,11 +40,13 @@ jobs:
         BASE: ${{ github.event.pull_request.base.sha }}
         TIP: ${{ github.event.pull_request.head.sha }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
+        DRAFT: ${{ github.event.pull_request.draft }}
+        SECURITY_RECORD: ${{ vars.EMU_802_FILTER_SECURITY_RECORD }}
         REVIEW_SHA256: ${{ vars.EMU_802_PHASE6A_REVIEW_SHA256 }}
       run: |
         set -euo pipefail
         python3 -I - <<'PY'
-        """Embedded in Phase 6A security. No writes, no secrets, no PR code execution."""
+        """Embedded in Phase 6A security. No repository writes, no secrets, no PR code execution."""
         import hashlib,json,os,re,subprocess
         REPOS={'speedy005/oscam-emu-new':'1510341526','speedy005/oscam-emu-803':'1516713964'}
 
@@ -88,6 +90,69 @@ jobs:
                 if name=='globals.h':kind='VERSION' if version_only(x,y) else 'BLOCK'
                 rows.append([name,kind,old,new])
             return rows
+        # Included in the read-only Phase 6A security step.
+        INCIDENT='5e05f4d56183ebbc85345e7c6ab5fe7648f4309f'
+        FILTER='c88c0b3d61756db7c2125aaa54365d5ffddb7cf6'
+        SCOPE={'module-newcamd.c','oscam-chk.c','oscam-conf-chk.c','oscam-ecm.c'}
+
+        def correction(evidence,commits,blocked):
+            def deny():
+                raise SystemExit('Critical or unclassified paths blocked: '+ascii(blocked))
+            if not set(blocked)<=SCOPE or INCIDENT not in commits[:-1]:deny()
+            if oid(git('rev-parse',INCIDENT+':oscam-chk.c').decode().strip())!=FILTER:deny()
+            for ref in (evidence['tip'],evidence['test']):
+                if oid(git('rev-parse',ref+':oscam-chk.c').decode().strip())==FILTER:deny()
+                version=re.findall(rb'(?m)^#define[ \t]+CS_VERSION[ \t]+"[0-9]+\.[0-9]+\.[0-9]+-([0-9]+)(?:-80[23])?"\r?$',git('show',ref+':globals.h'))
+                if len(version)!=1 or int(version[0])<=12102:deny()
+            # Do not silently include additional critical changes outside the original incident.
+            for parent,commit,rows in evidence['changes'][1:]:
+                for path,kind,old,new in rows:
+                    if kind=='BLOCK' and commit!=INCIDENT and (path!='oscam-chk.c' or commits.index(commit)<commits.index(INCIDENT)):deny()
+            for _,_,rows in evidence['changes']:
+                for path,kind,old,new in rows:
+                    if kind!='BLOCK':continue
+                    for blob in (old,new):
+                        data=git('cat-file','blob',oid(blob))
+                        if b'\0' in data:deny()
+                        data.decode('utf-8')
+            evidence['policy']='phase6a-filter-correction-v1'
+            evidence['incident']=INCIDENT
+            return evidence
+
+        def attest(env,evidence,digest):
+            def stop():
+                raise SystemExit('Critical or unclassified paths blocked: explicit security evidence required')
+            if env.get('DRAFT')!='false':stop()
+            import tempfile,pathlib
+            try:envelope=json.loads(env.get('SECURITY_RECORD',''))
+            except ValueError:stop()
+            if not isinstance(envelope,dict) or set(envelope)!={'record','signature'}:stop()
+            record=envelope['record']
+            if not isinstance(record,dict) or set(record)!={'target','decision','scope','reviewer','report_sha256','cases','commits','final'}:stop()
+            if record['target']!={k:evidence[k] for k in ('repo','pr','base','tip','test')}:stop()
+            if record['decision']!='APPROVE_VERIFIED_FILTER_CORRECTION' or record['scope']!=digest:stop()
+            if not re.fullmatch('[a-zA-Z0-9-]{1,39}',str(record['reviewer'])) or not isinstance(record['reviewer'],str):stop()
+            if not isinstance(record['report_sha256'],str) or not re.fullmatch('[a-f0-9]{64}',record['report_sha256']):stop()
+            if record['cases']!={'baseline':'FAIL_REPRODUCED','invalid_port':'DENIED_BEFORE_READER','valid_port':'PASS','user_denial':'PASS','account_denial':'PASS','missing_context':'SAFE'}:stop()
+            if record['commits']!=[{'sha':c,'diff':review_digest(rows),'review':'REVIEWED'} for _,c,rows in evidence['changes'][1:]]:stop()
+            if record['final']!={'sha':evidence['test'],'tree':evidence['tree'],'diff':review_digest(evidence['changes'][0][2]),'review':'PASS'}:stop()
+            # Trust is anchored in the pre-merge base. No key from the PR or the record.
+            keypath='.github/phase6a-filter-signer.pub'
+            keyref=evidence['base']+':'+keypath
+            if not git('ls-tree',evidence['base'],'--',keypath).startswith(b'100644 blob '):stop()
+            signer=git('show',keyref).decode('ascii').strip()
+            if not re.fullmatch(r'ssh-ed25519 [A-Za-z0-9+/]{68}',signer):stop()
+            sig=envelope['signature']
+            if not isinstance(sig,str) or len(sig)>2048 or not sig.startswith('-----BEGIN SSH SIGNATURE-----'):stop()
+            with tempfile.TemporaryDirectory() as tmp:
+                keys=pathlib.Path(tmp,'allowed');signature=pathlib.Path(tmp,'signature')
+                keys.write_text('security '+signer+'\n',encoding='ascii')
+                signature.write_text(sig,encoding='ascii')
+                raw=json.dumps(record,sort_keys=True,separators=(',',':')).encode('ascii')
+                check=subprocess.run(['ssh-keygen','-Y','verify','-I','security','-n','oscam-filter-review-v1','-f',str(keys),'-s',str(signature)],input=raw,capture_output=True,timeout=10)
+                if check.returncode:stop()
+            return review_digest({'evidence':evidence,'security':record})
+
         def evidence_for(env):
             base,tip=oid(env['BASE']),oid(env['TIP'])
             head=oid(git('rev-parse','HEAD').decode().strip())
@@ -107,11 +172,11 @@ jobs:
                 if len(parents)!=1:raise SystemExit('Unexpected parent count')
                 changes.append([parents[0],c,inspect(oid(parents[0]),c)])
             blocked=sorted({path for _,_,rows in changes for path,kind,_,_ in rows if kind=='BLOCK'})
-            if blocked:
-                raise SystemExit('Critical or unclassified paths blocked: '+ascii(blocked))
-            return {'policy':'phase6a-review-v2','repo':repo,'repo_id':REPOS[repo],'pr':pr,
+            evidence={'policy':'phase6a-review-v2','repo':repo,'repo_id':REPOS[repo],'pr':pr,
                     'base':base,'tip':tip,'test':head,'tree':oid(git('rev-parse','HEAD^{tree}').decode().strip()),
                     'changes':changes}
+            if tip==INCIDENT:raise SystemExit('Critical or unclassified paths blocked: r12102')
+            return correction(evidence,commits,blocked) if blocked else evidence
 
         def review_digest(evidence):
             encoded=json.dumps(evidence,sort_keys=True,separators=(',',':')).encode('ascii')
@@ -120,12 +185,39 @@ jobs:
         def check(env):
             evidence=evidence_for(env)
             digest=review_digest(evidence)
+            if 'incident' in evidence:
+                print('Security target',evidence['repo'],evidence['pr'],evidence['base'],evidence['tip'],evidence['test'])
+                print('Security scope SHA256',digest)
+                for _,commit,rows in evidence['changes']:
+                    print('Review item',commit,review_digest(rows))
+                print('Final tree',evidence['tree'])
+                digest=attest(env,evidence,digest)
             print('Review SHA256',digest)
             print('Review required for',evidence['repo'],evidence['pr'],evidence['base'],evidence['tip'],evidence['test'],evidence['tree'])
+            if env.get('DRAFT')!='false':
+                print('::warning::BLOCKED_DRAFT - manual review required')
+                raise SystemExit('Draft cannot pass Phase 6A')
             if env.get('REVIEW_SHA256')!=digest:
+                print('::warning::BLOCKED_REVIEW - missing or outdated approval')
                 raise SystemExit('Manual approval required for this exact review SHA256')
             print('Exact review confirmed. All remaining Phase 6A checks are required.')
-        if __name__=='__main__':check(os.environ)
+        if __name__=='__main__':
+            try:
+                check(os.environ)
+            except SystemExit as exc:
+                reason=str(exc)
+                label='ERROR_VALIDATION'
+                if reason.startswith(('Critical or unclassified','Blocked file type','Binary change','Binary data')):
+                    label='BLOCKED_POLICY'
+                elif reason.startswith('Draft cannot'):
+                    label='BLOCKED_DRAFT'
+                elif reason.startswith('Manual approval required'):
+                    label='BLOCKED_REVIEW'
+                print('::notice::'+label)
+                if os.getenv('GITHUB_STEP_SUMMARY'):
+                    with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as log:
+                        print('### '+label, os.environ['TIP'],file=log)
+                raise
         PY
   integrity:
     name: EMU 802 integrity

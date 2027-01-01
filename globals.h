@@ -372,7 +372,7 @@
 #define WIKI_URL				"https://git.streamboard.info/common/oscam/-/wikis"
 #define BOARD_URL				"https://github.com/oscam-mirror/oscam-emu/discussions"
 #ifndef CS_VERSION
-#define CS_VERSION				"2.26.12-12100"
+#define CS_VERSION				"2.27.01-12109"
 #endif
 #ifndef CS_GIT_COMMIT
 #define CS_GIT_COMMIT			"a2b4c6d8"
@@ -1976,6 +1976,7 @@ struct s_reader										// contains device info, reader info and card info
 #endif
 
 #ifdef READER_VIACCESS
+	uint8_t			ecmending;						// 0: skip ending 01 (default); 1: skip ending 00
 	AES_ENTRY		*aes_list;						// multi AES linked list
 	uint8_t			initCA28;						// To set when CA28 succeed
 	uint32_t		key_schedule1[32];
@@ -2331,7 +2332,6 @@ struct s_config
 	int8_t			https_force_secure_mode;
 	int8_t			https_auto_create_cert;
 	char			*http_cert;
-	char			*http_help_lang;
 	char			*http_locale;
 	char			*http_oscam_label;
 	int32_t			http_emmu_clean;
